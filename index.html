@@ -288,12 +288,19 @@
       justify-content: space-between;
       margin-bottom: 10px;
       gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .rest-header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
     }
 
     .toggle-wrap {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       font-size: 13px;
       color: var(--text-sec);
       cursor: pointer;
@@ -359,6 +366,17 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
+      border: 1.5px solid transparent;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+
+    @keyframes restPulse {
+      0%, 100% { border-color: var(--green); box-shadow: 0 0 0 0 rgba(48, 209, 88, 0.45); }
+      50% { border-color: #fff; box-shadow: 0 0 18px 2px rgba(48, 209, 88, 0.45); }
+    }
+
+    .rest-display-box.alert-flash {
+      animation: restPulse 0.65s ease-in-out 4;
     }
 
     .rest-top {
@@ -974,9 +992,12 @@
       <div class="card">
         <div class="rest-header">
           <div style="font-weight:600; font-size:15px;">Таймер відпочинку</div>
-          <div class="toggle-wrap" onclick="toggleAutoRest()">
-            <span>Автостарт</span>
-            <div id="auto-rest-switch" class="switch on"></div>
+          <div class="rest-header-right">
+            <button class="btn btn-xs" onclick="testBeep()" title="Перевірити звук">🔊 Тест</button>
+            <div class="toggle-wrap" onclick="toggleAutoRest()">
+              <span>Авто</span>
+              <div id="auto-rest-switch" class="switch on"></div>
+            </div>
           </div>
         </div>
 
@@ -987,7 +1008,7 @@
           <button class="preset-btn" data-sec="120" onclick="selectRestPreset(120)">120 с</button>
         </div>
 
-        <div class="rest-display-box">
+        <div id="rest-display-box" class="rest-display-box">
           <div class="rest-top">
             <div id="rest-countdown" class="rest-countdown">01:00</div>
             <div style="display:flex; gap:6px;">
@@ -1246,7 +1267,206 @@
     let libFilterMuscle = 'Всі';
     let pickerFilterMuscle = 'Всі';
     let analyticsDays = 30;
+
+    /* ======================== IOS-RELIABLE AUDIO ENGINE ======================== */
+    // Generates an in-memory PCM WAV data URI:
+    // 0.00s - 0.15s: silence (used for silent unlock on iOS user gesture)
+    // 0.15s - 0.98s: 3 crisp fitness beeps (880 Hz, 880 Hz, 1175 Hz)
+    // Using HTML5 <audio> plays on the iOS media channel (works even in Silent Mode!).
+    const SILENCE_LEAD_SEC = 0.15;
+    let beepAudio = null;
+    let audioUnlocked = false;
+    let isPlayingBeep = false;
     let audioCtx = null;
+
+    function buildBeepWavDataURI() {
+      const sampleRate = 22050;
+      const totalSec = 1.05;
+      const numSamples = Math.floor(sampleRate * totalSec);
+      const dataSize = numSamples * 2;
+      const buffer = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buffer);
+
+      function writeStr(offset, str) {
+        for (let i = 0; i < str.length; i++) {
+          view.setUint8(offset + i, str.charCodeAt(i));
+        }
+      }
+
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // Mono
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, dataSize, true);
+
+      const tones = [
+        { start: 0.15, end: 0.30, freq: 880 },
+        { start: 0.38, end: 0.53, freq: 880 },
+        { start: 0.61, end: 0.95, freq: 1174.66 }
+      ];
+
+      let offset = 44;
+      for (let i = 0; i < numSamples; i++) {
+        const t = i / sampleRate;
+        let sample = 0;
+        for (let k = 0; k < tones.length; k++) {
+          const tn = tones[k];
+          if (t >= tn.start && t <= tn.end) {
+            const localT = t - tn.start;
+            const dur = tn.end - tn.start;
+            let env = 1;
+            if (localT < 0.008) env = localT / 0.008;
+            else if (dur - localT < 0.015) env = (dur - localT) / 0.015;
+            // Mix fundamental + subtle harmonic for loud speaker clarity
+            sample = (Math.sin(2 * Math.PI * tn.freq * t) * 0.78 + Math.sin(2 * Math.PI * tn.freq * 2 * t) * 0.15) * env;
+            break;
+          }
+        }
+        const int16 = Math.max(-32767, Math.min(32767, Math.round(sample * 30000)));
+        view.setInt16(offset, int16, true);
+        offset += 2;
+      }
+
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      const chunkSize = 8192;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+      }
+      return 'data:audio/wav;base64,' + btoa(binary);
+    }
+
+    function initAudioEngine() {
+      if (beepAudio) return;
+      try {
+        beepAudio = new Audio(buildBeepWavDataURI());
+        beepAudio.preload = 'auto';
+        beepAudio.setAttribute('playsinline', '');
+        beepAudio.volume = 1.0;
+        beepAudio.load();
+      } catch (e) {}
+    }
+
+    function unlockAudio() {
+      initAudioEngine();
+      // 1) Unlock HTML5 <audio> by playing a tiny slice of its silent lead-in during a user gesture
+      if (beepAudio && !audioUnlocked && !isPlayingBeep) {
+        try {
+          beepAudio.currentTime = 0;
+          const p = beepAudio.play();
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              audioUnlocked = true;
+              if (!isPlayingBeep) {
+                setTimeout(() => {
+                  if (!isPlayingBeep && beepAudio) {
+                    beepAudio.pause();
+                    beepAudio.currentTime = 0;
+                  }
+                }, 40);
+              }
+            }).catch(() => {});
+          }
+        } catch (e) {}
+      }
+
+      // 2) Unlock Web Audio API fallback
+      try {
+        if (!audioCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) audioCtx = new AC();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      } catch (e) {}
+    }
+
+    // Unlock audio on the very first touch or click anywhere in the app
+    document.addEventListener('touchstart', unlockAudio, { passive: true });
+    document.addEventListener('click', unlockAudio, { passive: true });
+
+    function playWebAudioFallback() {
+      try {
+        if (!audioCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) audioCtx = new AC();
+        }
+        if (!audioCtx) return;
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const now = audioCtx.currentTime;
+        [
+          { offset: 0, dur: 0.15, freq: 880 },
+          { offset: 0.23, dur: 0.15, freq: 880 },
+          { offset: 0.46, dur: 0.32, freq: 1174.66 }
+        ].forEach(n => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(n.freq, now + n.offset);
+          gain.gain.setValueAtTime(0.45, now + n.offset);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + n.offset + n.dur);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now + n.offset);
+          osc.stop(now + n.offset + n.dur + 0.02);
+        });
+      } catch (e) {}
+    }
+
+    function flashRestBox() {
+      const box = document.getElementById('rest-display-box');
+      if (!box) return;
+      box.classList.remove('alert-flash');
+      void box.offsetWidth;
+      box.classList.add('alert-flash');
+    }
+
+    function playBeep() {
+      initAudioEngine();
+      flashRestBox();
+
+      if (navigator.vibrate) {
+        try { navigator.vibrate([220, 100, 220, 100, 300]); } catch (e) {}
+      }
+
+      if (beepAudio) {
+        try {
+          isPlayingBeep = true;
+          beepAudio.pause();
+          beepAudio.currentTime = SILENCE_LEAD_SEC;
+          beepAudio.volume = 1.0;
+          const playPromise = beepAudio.play();
+          if (playPromise && typeof playPromise.then === 'function') {
+            playPromise.then(() => {
+              audioUnlocked = true;
+            }).catch(() => {
+              isPlayingBeep = false;
+              playWebAudioFallback();
+            });
+          }
+          beepAudio.onended = () => { isPlayingBeep = false; };
+          return;
+        } catch (e) {
+          isPlayingBeep = false;
+        }
+      }
+      playWebAudioFallback();
+    }
+
+    function testBeep() {
+      unlockAudio();
+      playBeep();
+      showToast('Сигнал таймера 🔊');
+    }
 
     /* ======================== HELPERS ======================== */
     function loadJSON(key, fallback) {
@@ -1314,33 +1534,7 @@
       el.textContent = msg;
       el.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove('show'), 2300);
-    }
-
-    function playBeep() {
-      try {
-        if (!audioCtx) {
-          const AC = window.AudioContext || window.webkitAudioContext;
-          if (AC) audioCtx = new AC();
-        }
-        if (audioCtx) {
-          if (audioCtx.state === 'suspended') audioCtx.resume();
-          const now = audioCtx.currentTime;
-          [0, 0.22, 0.44].forEach((offset, i) => {
-            const osc = audioCtx.createOscillator();
-            const gain = audioCtx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(i === 2 ? 1046.5 : 880, now + offset);
-            gain.gain.setValueAtTime(0.22, now + offset);
-            gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.18);
-            osc.connect(gain);
-            gain.connect(audioCtx.destination);
-            osc.start(now + offset);
-            osc.stop(now + offset + 0.19);
-          });
-        }
-        if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-      } catch (e) {}
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
     }
 
     /* ======================== NAVIGATION ======================== */
@@ -1366,13 +1560,7 @@
     }
 
     function toggleWorkoutTimer() {
-      // Unlock audio context on iOS user interaction
-      try {
-        if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
-      } catch (e) {}
+      unlockAudio();
 
       if (!activeWorkout.running) {
         if (!activeWorkout.startedAt) activeWorkout.startedAt = new Date().toISOString();
@@ -1488,6 +1676,7 @@
 
     /* ======================== REST TIMER ======================== */
     function selectRestPreset(sec) {
+      unlockAudio();
       settings.restPreset = sec;
       restTotal = sec;
       restRemaining = sec;
@@ -1495,7 +1684,6 @@
       restEndTime = null;
       saveAll();
       updateRestUI();
-      // Start immediately on tap for convenience
       startRestTimer(sec);
     }
 
@@ -1506,6 +1694,7 @@
     }
 
     function startRestTimer(sec = null) {
+      unlockAudio();
       if (sec !== null) {
         restTotal = sec;
         restRemaining = sec;
@@ -1518,6 +1707,7 @@
     }
 
     function toggleRestTimer() {
+      unlockAudio();
       if (restRunning) {
         restRemaining = Math.max(0, (restEndTime - Date.now()) / 1000);
         restRunning = false;
@@ -1529,6 +1719,7 @@
     }
 
     function adjustRest(delta) {
+      unlockAudio();
       if (restRunning) {
         restEndTime += delta * 1000;
         const left = (restEndTime - Date.now()) / 1000;
@@ -1575,8 +1766,7 @@
       btn.className = restRunning ? 'btn btn-orange btn-xs' : 'btn btn-primary btn-xs';
     }
 
-    // Master 250ms tick for both timers (uses wall-clock Date.now() so iOS backgrounding stays accurate)
-    setInterval(() => {
+    function checkTimers() {
       if (activeWorkout.running) {
         updateWorkoutTimerUI();
       }
@@ -1594,21 +1784,25 @@
           updateRestUI();
         }
       }
-    }, 250);
+    }
+
+    setInterval(checkTimers, 250);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) checkTimers();
+    });
 
     /* ======================== ACTIVE WORKOUT EXERCISES ======================== */
     function addExerciseToWorkout(exId) {
+      unlockAudio();
       const libEx = library.find(e => e.id === exId);
       if (!libEx) return;
 
-      // Auto-start workout timer if first exercise and not running yet
       if (!activeWorkout.startedAt && !activeWorkout.running && activeWorkout.elapsedSec === 0) {
         activeWorkout.startedAt = new Date().toISOString();
         activeWorkout.running = true;
         activeWorkout.lastTickAt = Date.now();
       }
 
-      // Pre-fill last used weight/reps from history if available
       let defWeight = libEx.type === 'weight' ? 20 : 0;
       let defReps = libEx.type === 'time' ? 60 : 12;
       for (const h of history) {
@@ -1678,6 +1872,7 @@
     }
 
     function toggleSetDone(exUid, setId) {
+      unlockAudio();
       const ex = activeWorkout.exercises.find(e => e.uid === exUid);
       if (!ex) return;
       const set = ex.sets.find(s => s.id === setId);
@@ -1726,7 +1921,7 @@
       }
 
       container.innerHTML = activeWorkout.exercises.map(ex => {
-        const col1Label = ex.type === 'weight' ? 'Вага (кг)' : (ex.type === 'time' ? 'Дод. кг' : 'Дод. кг');
+        const col1Label = ex.type === 'weight' ? 'Вага (кг)' : 'Дод. кг';
         const col2Label = ex.type === 'time' ? 'Сек' : 'Повт';
         const color = MUSCLE_COLORS[ex.muscle] || '#0a84ff';
 
@@ -2333,6 +2528,7 @@
       });
       document.getElementById('today-date').textContent = nowStr.charAt(0).toUpperCase() + nowStr.slice(1);
 
+      initAudioEngine();
       updateWorkoutTimerUI();
       updateRestUI();
       renderActiveWorkout();
