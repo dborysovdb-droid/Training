@@ -117,6 +117,12 @@
       transform: scale(0.97);
     }
 
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+      transform: none;
+    }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -531,10 +537,13 @@
     /* Filter Pills */
     .pills-scroll {
       display: flex;
+      align-items: center;
       gap: 8px;
       overflow-x: auto;
-      padding-bottom: 4px;
-      margin-bottom: 12px;
+      overflow-y: hidden;
+      padding: 2px 0 6px;
+      margin-bottom: 10px;
+      flex-shrink: 0;
       -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
     }
@@ -550,6 +559,7 @@
       color: var(--text-sec);
       font-size: 13px;
       font-weight: 600;
+      line-height: 1.2;
       white-space: nowrap;
       flex-shrink: 0;
     }
@@ -567,8 +577,15 @@
       gap: 10px;
       padding: 12px;
       background: var(--surface-2);
+      border: 1px solid transparent;
       border-radius: 12px;
       margin-bottom: 8px;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .lib-item.selected {
+      background: var(--accent-soft);
+      border-color: var(--accent);
     }
 
     .lib-item-info {
@@ -588,6 +605,25 @@
       font-size: 12px;
       color: var(--text-sec);
       margin-top: 2px;
+    }
+
+    .picker-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .lib-item.selected .picker-mark {
+      background: var(--accent);
+      color: #fff;
+      font-size: 14px;
     }
 
     /* Analytics */
@@ -871,7 +907,7 @@
       background: var(--surface);
       border-radius: 22px 22px 0 0;
       border-top: 1px solid var(--border);
-      padding: 16px 16px calc(20px + var(--safe-bottom));
+      padding: 16px 16px calc(16px + var(--safe-bottom));
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -882,6 +918,11 @@
       align-items: center;
       justify-content: space-between;
       margin-bottom: 12px;
+      flex-shrink: 0;
+    }
+
+    .modal-sheet > .form-group {
+      flex-shrink: 0;
     }
 
     .modal-title {
@@ -893,6 +934,14 @@
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
       flex: 1;
+      min-height: 0;
+    }
+
+    .modal-footer {
+      flex-shrink: 0;
+      padding-top: 12px;
+      margin-top: 8px;
+      border-top: 1px solid var(--border);
     }
 
     /* Toast */
@@ -1174,7 +1223,7 @@
   <div id="picker-modal" class="modal-backdrop" onclick="if(event.target===this) closePickerModal()">
     <div class="modal-sheet">
       <div class="modal-head">
-        <div class="modal-title">Обрати вправу</div>
+        <div class="modal-title">Обрати вправи</div>
         <button class="btn-icon" onclick="closePickerModal()">✕</button>
       </div>
       <div class="form-group">
@@ -1182,6 +1231,11 @@
       </div>
       <div class="pills-scroll" id="picker-filter-pills"></div>
       <div class="modal-body" id="picker-list"></div>
+      <div class="modal-footer">
+        <button id="btn-picker-confirm" class="btn btn-primary btn-full" onclick="confirmPickerSelection()" disabled>
+          Обери вправи
+        </button>
+      </div>
     </div>
   </div>
 
@@ -1263,16 +1317,13 @@
     let restRunning = false;
     let restEndTime = null;
 
-    // UI Filter states
+    // UI Filter & Picker states
     let libFilterMuscle = 'Всі';
     let pickerFilterMuscle = 'Всі';
+    let pickerSelectedIds = [];
     let analyticsDays = 30;
 
     /* ======================== IOS-RELIABLE AUDIO ENGINE ======================== */
-    // Generates an in-memory PCM WAV data URI:
-    // 0.00s - 0.15s: silence (used for silent unlock on iOS user gesture)
-    // 0.15s - 0.98s: 3 crisp fitness beeps (880 Hz, 880 Hz, 1175 Hz)
-    // Using HTML5 <audio> plays on the iOS media channel (works even in Silent Mode!).
     const SILENCE_LEAD_SEC = 0.15;
     let beepAudio = null;
     let audioUnlocked = false;
@@ -1325,7 +1376,6 @@
             let env = 1;
             if (localT < 0.008) env = localT / 0.008;
             else if (dur - localT < 0.015) env = (dur - localT) / 0.015;
-            // Mix fundamental + subtle harmonic for loud speaker clarity
             sample = (Math.sin(2 * Math.PI * tn.freq * t) * 0.78 + Math.sin(2 * Math.PI * tn.freq * 2 * t) * 0.15) * env;
             break;
           }
@@ -1357,7 +1407,6 @@
 
     function unlockAudio() {
       initAudioEngine();
-      // 1) Unlock HTML5 <audio> by playing a tiny slice of its silent lead-in during a user gesture
       if (beepAudio && !audioUnlocked && !isPlayingBeep) {
         try {
           beepAudio.currentTime = 0;
@@ -1378,7 +1427,6 @@
         } catch (e) {}
       }
 
-      // 2) Unlock Web Audio API fallback
       try {
         if (!audioCtx) {
           const AC = window.AudioContext || window.webkitAudioContext;
@@ -1390,7 +1438,6 @@
       } catch (e) {}
     }
 
-    // Unlock audio on the very first touch or click anywhere in the app
     document.addEventListener('touchstart', unlockAudio, { passive: true });
     document.addEventListener('click', unlockAudio, { passive: true });
 
@@ -1792,10 +1839,9 @@
     });
 
     /* ======================== ACTIVE WORKOUT EXERCISES ======================== */
-    function addExerciseToWorkout(exId) {
-      unlockAudio();
+    function pushExerciseToWorkoutData(exId) {
       const libEx = library.find(e => e.id === exId);
-      if (!libEx) return;
+      if (!libEx) return null;
 
       if (!activeWorkout.startedAt && !activeWorkout.running && activeWorkout.elapsedSec === 0) {
         activeWorkout.startedAt = new Date().toISOString();
@@ -1824,6 +1870,14 @@
           { id: uid('s'), weight: defWeight, reps: defReps, done: false }
         ]
       });
+
+      return libEx;
+    }
+
+    function addExerciseToWorkout(exId) {
+      unlockAudio();
+      const libEx = pushExerciseToWorkoutData(exId);
+      if (!libEx) return;
 
       saveAll();
       closePickerModal();
@@ -2054,12 +2108,63 @@
     function openPickerModal() {
       document.getElementById('picker-search').value = '';
       pickerFilterMuscle = 'Всі';
+      pickerSelectedIds = [];
       renderPickerList();
+      updatePickerConfirmBtn();
       document.getElementById('picker-modal').classList.add('open');
     }
 
     function closePickerModal() {
+      pickerSelectedIds = [];
       document.getElementById('picker-modal').classList.remove('open');
+    }
+
+    function togglePickerExercise(exId) {
+      unlockAudio();
+      const idx = pickerSelectedIds.indexOf(exId);
+      if (idx >= 0) {
+        pickerSelectedIds.splice(idx, 1);
+      } else {
+        pickerSelectedIds.push(exId);
+      }
+      renderPickerList();
+      updatePickerConfirmBtn();
+    }
+
+    function updatePickerConfirmBtn() {
+      const btn = document.getElementById('btn-picker-confirm');
+      if (!btn) return;
+      const count = pickerSelectedIds.length;
+      btn.disabled = count === 0;
+      if (count === 0) {
+        btn.textContent = 'Обери вправи';
+      } else if (count === 1) {
+        btn.textContent = 'Додати 1 вправу';
+      } else {
+        btn.textContent = `Додати обрані (${count})`;
+      }
+    }
+
+    function confirmPickerSelection() {
+      if (pickerSelectedIds.length === 0) return;
+      unlockAudio();
+      const added = [];
+      pickerSelectedIds.forEach(id => {
+        const res = pushExerciseToWorkoutData(id);
+        if (res) added.push(res);
+      });
+      if (added.length === 0) return;
+
+      saveAll();
+      closePickerModal();
+      renderActiveWorkout();
+      updateWorkoutTimerUI();
+
+      if (added.length === 1) {
+        showToast(`Додано: ${added[0].name}`);
+      } else {
+        showToast(`Додано вправ: ${added.length}`);
+      }
     }
 
     function renderPickerList() {
@@ -2081,15 +2186,18 @@
         return;
       }
 
-      listEl.innerHTML = filtered.map(ex => `
-        <div class="lib-item" style="cursor:pointer;" onclick="addExerciseToWorkout('${ex.id}')">
-          <div class="lib-item-info">
-            <div class="lib-item-name">${escapeHTML(ex.name)}</div>
-            <div class="lib-item-meta">${escapeHTML(ex.muscle)} · ${typeLabel(ex.type)}</div>
+      listEl.innerHTML = filtered.map(ex => {
+        const isSelected = pickerSelectedIds.includes(ex.id);
+        return `
+          <div class="lib-item ${isSelected ? 'selected' : ''}" style="cursor:pointer;" onclick="togglePickerExercise('${ex.id}')">
+            <div class="lib-item-info">
+              <div class="lib-item-name">${escapeHTML(ex.name)}</div>
+              <div class="lib-item-meta">${escapeHTML(ex.muscle)} · ${typeLabel(ex.type)}</div>
+            </div>
+            <span class="picker-mark">${isSelected ? '✓' : '+'}</span>
           </div>
-          <span style="color:var(--accent); font-weight:700; font-size:18px;">+</span>
-        </div>
-      `).join('');
+        `;
+      }).join('');
     }
 
     /* ======================== ANALYTICS ======================== */
